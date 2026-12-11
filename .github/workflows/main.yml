@@ -7,9 +7,11 @@ on:
   pull_request:
     branches: [main]
 
+# CI only needs to read the repository contents.
 permissions:
   contents: read
 
+# Cancel an older run of the same branch/PR when a newer commit is pushed.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -20,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
+    # Throw-away MongoDB used only for this run. No credentials are needed.
     services:
       mongo:
         image: mongo:7.0
@@ -32,6 +35,7 @@ jobs:
           --health-retries 12
 
     env:
+      # Points at the service container above.
       MONGO_TEST_URI: mongodb://127.0.0.1:27017/student_management_test
 
     steps:
@@ -48,14 +52,14 @@ jobs:
         run: npm ci
 
       - name: Validate JavaScript syntax
-        run: npm run check:syntax
+        run: node scripts/check-syntax.js
 
       - name: Run automated tests
         run: npm test
 
-      - name: Validate application starts
+      - name: Validate the application starts (smoke test)
         run: npm run smoke
 
-      - name: Show MongoDB logs on failure
+      - name: Show MongoDB container logs (only if a step failed)
         if: failure()
         run: docker logs "$(docker ps --quiet --filter ancestor=mongo:7.0 | head -n 1)" || true
