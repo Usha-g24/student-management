@@ -1,0 +1,44 @@
+
+name: Student Management CI
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and Validate
+    runs-on: ubuntu-latest
+
+    steps:
+      # Step 1: Checkout repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Step 2: Setup Node.js
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Step 3: Install dependencies
+      - name: Install Dependencies
+        run: npm ci
+
+      # Step 4: Check JavaScript syntax
+      - name: Validate JavaScript Syntax
+        run: |
+          git ls-files '*.js' -z | xargs -0 -r -n1 node --check
+
+      # Step 5: Verify CI completion
+      - name: CI Completed
+        run: echo "Student Management CI Passed Successfully!"
