@@ -1,4 +1,3 @@
-
 name: CI
 
 on:
@@ -7,22 +6,20 @@ on:
   pull_request:
     branches: [main]
 
-# CI only needs to read the repository contents.
 permissions:
   contents: read
 
-# Cancel an older run of the same branch/PR when a newer commit is pushed.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   ci:
-    name: Syntax, tests and app validation
+    name: Syntax, install and API validation
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
-    # Throw-away MongoDB used only for this run. No credentials are needed.
+    # Temporary MongoDB for this run only (no credentials needed)
     services:
       mongo:
         image: mongo:7.0
@@ -35,8 +32,9 @@ jobs:
           --health-retries 12
 
     env:
-      # Points at the service container above.
-      MONGO_TEST_URI: mongodb://127.0.0.1:27017/student_management_test
+      # Local throw-away database on the runner. Not a secret.
+      MONGO_URI: mongodb://127.0.0.1:27017/student_management_ci
+      PORT: 3000
 
     steps:
       - name: Checkout repository
@@ -52,14 +50,101 @@ jobs:
         run: npm ci
 
       - name: Validate JavaScript syntax
-        run: node scripts/check-syntax.js
+        shell: bash
+        run: |
+          find . -type f -name "*.js" \
+            -not -path "./node_modules/*" \
+            -not -path "./.git/*" \
+            -print0 | xargs -0 -r -n1 node --check
+          echo "All JavaScript files have valid syntax."
 
-      - name: Run automated tests
-        run: npm test
+      - name: Start app and test the APIs
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      - name: Validate the application starts (smoke test)
-        run: npm run smoke
+          BASE="http://127.0.0.1:${PORT}"
 
-      - name: Show MongoDB container logs (only if a step failed)
+          # ---- start the real server in the background ----
+          node server.js > server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          # ---- wait until it answers (max 30 seconds) ----
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -fsS "$BASE/" > /dev/null 2>&1; then READY=1; break; fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "ERROR: server.js exited early"; cat server.log; exit 1
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: server did not start within 30 seconds"; cat server.log; exit 1
+          fi
+          echo "Server is up and connected to MongoDB."
+
+          # ---- helper: expect an HTTP status code ----
+          check() {  # check "<name>" <expected> <method> <path> [json body]
+            local name="$1" expected="$2" method="$3" path="$4" body="${5:-}"
+            local code
+            if [ -n "$body" ]; then
+              code=$(curl -sS -o response.json -w '%{http_code}' -X "$method" \
+                -H 'Content-Type: application/json' -d "$body" "$BASE$path")
+            else
+              code=$(curl -sS -o response.json -w '%{http_code}' -X "$method" "$BASE$path")
+            fi
+            if [ "$code" != "$expected" ]; then
+              echo "FAIL: $name (expected $expected, got $code)"; cat response.json; echo
+              exit 1
+            fi
+            echo "PASS: $name -> $code"
+          }
+
+          # ---- helper: assert a JavaScript condition on the last response (d = parsed JSON) ----
+          assert_json() {
+            node -e "const d=require('./response.json'); if(!($1)){console.error('FAIL: assertion failed: $1'); console.error(JSON.stringify(d)); process.exit(1)}"
+          }
+
+          # ---- tests ----
+          check "Home route"                  200 GET  /
+          assert_json 'd.success === true'
+
+          check "Unknown route returns 404"   404 GET  /api/does-not-exist
+
+          check "Create student"              201 POST /api/students \
+            '{"name":"CI Student","email":"ci-student@example.com","age":21,"course":"CSE","city":"Hyderabad"}'
+          ID=$(node -p "require('./response.json').data._id")
+          test -n "$ID" && test "$ID" != "null"
+
+          check "Create student without email is rejected" 400 POST /api/students '{"name":"No Email"}'
+          check "Duplicate email is rejected"  400 POST /api/students \
+            '{"name":"CI Student","email":"ci-student@example.com"}'
+
+          check "List students"               200 GET  /api/students
+          assert_json 'd.count >= 1'
+
+          check "Get student by id"           200 GET  "/api/students/$ID"
+          assert_json 'd.data.email === "ci-student@example.com"'
+
+          check "Update student"              200 PUT  "/api/students/$ID" '{"city":"Warangal"}'
+          assert_json 'd.data.city === "Warangal"'
+
+          check "Malformed id returns 400"    400 GET  /api/students/not-a-valid-id
+          check "Delete student"              200 DELETE "/api/students/$ID"
+          check "Deleted student returns 404" 404 GET  "/api/students/$ID"
+
+          check "List employees"              200 GET  /api/employees
+          check "List products"               200 GET  /api/products
+
+          # S3 routes are NOT called (they need AWS credentials).
+          echo "All API checks passed."
+
+      - name: Show server and MongoDB logs (only if a step failed)
         if: failure()
-        run: docker logs "$(docker ps --quiet --filter ancestor=mongo:7.0 | head -n 1)" || true
+        shell: bash
+        run: |
+          echo "===== server.log ====="
+          cat server.log 2>/dev/null || echo "(no server.log)"
+          echo "===== MongoDB container ====="
+          docker logs "$(docker ps --quiet --filter ancestor=mongo:7.0 | head -n 1)" 2>&1 | tail -50 || true
